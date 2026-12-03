@@ -26,6 +26,7 @@
 #include "Scenes/SceneCore.h"
 
 #include "MuHelper.h"
+#include "Data/GameData/SkillData/SkillDatabase.h"
 
 constexpr int MAX_ACTIONABLE_DISTANCE = 10;
 constexpr int DEFAULT_DURABILITY_THRESHOLD = 50;
@@ -622,6 +623,7 @@ namespace MUHelper
 
         case AT_SKILL_ALICE_BERSERKER:
         case AT_SKILL_ALICE_BERSERKER_STR:
+        case AT_SKILL_BerserkerProficiency:
             return CastIfMissing(g_isCharacterBuff(obj, eBuff_Berserker), false, false);
 
         case AT_SKILL_ALICE_THORNS:
@@ -894,7 +896,7 @@ namespace MUHelper
     {
         for (int i = 0; i < m_config.aiSkill.size(); i++)
         {
-            if (m_config.aiSkill[i] <= AT_SKILL_UNDEFINED || m_config.aiSkill[i] >= MAX_SKILLS)
+            if (m_config.aiSkill[i] <= AT_SKILL_UNDEFINED || g_SkillDatabase.Find(m_config.aiSkill[i]) == nullptr)
             {
                 return 0;
             }

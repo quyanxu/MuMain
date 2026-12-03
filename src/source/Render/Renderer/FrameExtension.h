@@ -10,7 +10,8 @@
 // A graphics feature kept out of the renderer's own code: the renderer asks every registered
 // extension, in order, at fixed points of the frame. With none registered (the default) every frame is
 // drawn as before. An extension registers itself once at startup, from its own source file (a static
-// registrar; MuClient links as a whole archive, so the file is kept). Every hook but NeedsHdrScene gets the
+// registrar; MuClient links as a whole archive, so the file is kept). Every hook but NeedsHdrScene, ShaderVariant and
+// UsesShaderVariant gets the
 // frame's mu::FrameDescription, so an extension never assumes an HDR scene or a feature the frame lacks.
 namespace mu
 {
@@ -44,9 +45,22 @@ public:
     {
         return false;
     }
+    // The shader variant the extension draws with (src/shaders/variants/<name>/), or empty for none. Asked whenever the
+    // renderer loads its shaders (at start-up and when anti-aliasing changes): it builds the HDR scene's pipelines
+    // again with the variant's fragment shaders, and the composite's and UI models' tone map with theirs, wherever the
+    // variant has one. Frames draw with it only while it is still the one named.
+    [[nodiscard]] virtual std::string_view ShaderVariant() const
+    {
+        return {};
+    }
+    // Whether the next frames draw with the variant. Only an HDR scene does (FrameDescription::shaderVariant).
+    [[nodiscard]] virtual bool UsesShaderVariant() const
+    {
+        return false;
+    }
     // After the frame's scene lighting (sun shadow included) and point lights are fully packed, just
     // before the shaders get them: may change the values they carry
-    // and set the lanes the shaders leave unused (SceneLightingUniform::lightingParameters x).
+    // and set the lanes the shaders leave unused (SceneLightingUniform::lightingParameters x, z and w).
     virtual void AdjustSceneLighting(const FrameDescription& /*frame*/, SceneLightingUniform& /*lighting*/) const {}
     virtual void AdjustDynamicLights(const FrameDescription& /*frame*/, DynamicLightsUniform& /*lights*/) const {}
     // Sets the lanes of a draw's parameters it owns, from the draw's blend state. They start at 0.
@@ -57,6 +71,12 @@ public:
     // Sets the lanes of the composite's tone-map parameters it owns. They start at 0. The composite shows
     // the HDR scene when frame.hdrScene and frame.view is PostProcessingView::Scene.
     virtual void AdjustToneMapParameters(const FrameDescription& /*frame*/, ToneMapParameters& /*parameters*/) const {}
+    // The scene lighting the models drawn for the UI through the UI model atlas and its render-target views
+    // (frame.uiModelAtlas) are lit with, starting as the scene's: may give them a light of their own. Without the
+    // atlas, or when a view can't be drawn, they take the scene's lighting and tone map.
+    virtual void AdjustUiModelLighting(const FrameDescription& /*frame*/, SceneLightingUniform& /*lighting*/) const {}
+    // The tone-map parameters the UI models are resolved with, starting as the composite's.
+    virtual void AdjustUiModelToneMap(const FrameDescription& /*frame*/, ToneMapParameters& /*parameters*/) const {}
     // Sets the lanes y to w of an Enhanced lit model draw's surface material it owns; they start at 0. Lane x is
     // the model's specular strength. `source.model` is only valid during the call.
     virtual void AdjustSurfaceMaterial(const FrameDescription& /*frame*/, const SurfaceSource& /*source*/,
@@ -85,12 +105,23 @@ void UnregisterFrameExtension(FrameExtension* extension);
 
 // Whether any extension asks for the HDR scene (FrameRequest::extensionNeedsHdrScene).
 [[nodiscard]] bool AnyNeedsHdrScene(std::span<FrameExtension* const> extensions);
+// The shader variant of the first extension that names one, in order; empty for none. One variant at a time: the
+// others' are left out.
+[[nodiscard]] std::string_view NamedShaderVariant(std::span<FrameExtension* const> extensions);
+// Whether the extension NamedShaderVariant takes the variant from uses it (FrameRequest::shaderVariant).
+[[nodiscard]] bool UsesNamedShaderVariant(std::span<FrameExtension* const> extensions);
 // A draw's parameters: zeros, then each extension's adjustment in order.
 [[nodiscard]] DrawParameters DrawParametersFor(const FrameDescription& frame, bool blendEnabled, BlendMode mode,
                                                std::span<FrameExtension* const> extensions);
 // The composite's tone-map parameters: zeros, then each extension's adjustment in order.
 [[nodiscard]] ToneMapParameters ToneMapParametersFor(const FrameDescription& frame,
                                                      std::span<FrameExtension* const> extensions);
+// The UI models' scene lighting: `lighting` (the scene's) after each extension's adjustment in order.
+void AdjustUiModelLightingFor(const FrameDescription& frame, SceneLightingUniform& lighting,
+                              std::span<FrameExtension* const> extensions);
+// The UI models' tone-map parameters: the composite's, then each extension's adjustment in order.
+[[nodiscard]] ToneMapParameters UiModelToneMapParametersFor(const FrameDescription& frame,
+                                                            std::span<FrameExtension* const> extensions);
 // A draw's surface material: the source's specular strength in x, then each extension's adjustment in order.
 [[nodiscard]] SurfaceMaterial SurfaceMaterialFor(const FrameDescription& frame, const SurfaceSource& source,
                                                  std::span<FrameExtension* const> extensions);
