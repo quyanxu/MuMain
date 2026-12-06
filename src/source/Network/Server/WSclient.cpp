@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "Core/Platform/Quit.h"
 #include "Core/Utilities/Random.h"
+#include "GameLogic/Buffs/PartyBuffs.h"
 #include "App/Control/ControlTaps.h"
 #include "Audio/SoundPlaces.h"
 #include "Core/Utilities/Log/MuLogger.h"
@@ -71,6 +72,7 @@
 #include "GameLogic/Pets/w_PetProcess.h"
 #include "Network/Server/CSMapServer.h"
 #include "Network/Server/IllusionTempleResult.h"
+#include "Network/Server/MasterSkillList.h"
 #include "Network/Server/TransformViewportEntry.h"
 #include "GameLogic/NPCs/npcGateSwitch.h"
 #include "GameLogic/Items/CComGem.h"
@@ -1728,18 +1730,26 @@ void ReceiveMagicList(const BYTE* ReceiveBuffer)
     g_ConsoleDebug->Write(MCD_RECEIVE, L"0x11 [ReceiveMagicList]");
 }
 
-void Receive_Master_SetSkillList(const PMSG_MASTER_SKILL_LIST_SEND* lpMsg)
+static_assert(sizeof(PMSG_MASTER_SKILL_LIST_SEND) == Network::Packets::MasterSkillListHeaderSize);
+static_assert(sizeof(PMSG_MASTER_SKILL_LIST) == Network::Packets::MasterSkillListRow::Size);
+
+void Receive_Master_SetSkillList(std::span<const BYTE> ReceiveBuffer)
 {
+    const auto rows = Network::Packets::ParseMasterSkillList(ReceiveBuffer);
+    if (!rows)
+    {
+        LogSafeCastSizeMismatch("PMSG_MASTER_SKILL_LIST_SEND", ReceiveBuffer.size(),
+                                Network::Packets::MasterSkillListHeaderSize);
+        return;
+    }
+
     g_MasterSkillLevels.Clear();
 
     std::vector<UI::Hud::MasterSkill> skills;
-    skills.reserve(lpMsg->count);
-    for (DWORD n = 0; n < lpMsg->count; n++)
+    skills.reserve(rows->size());
+    for (const auto& row : *rows)
     {
-        const auto* lpInfo = reinterpret_cast<const PMSG_MASTER_SKILL_LIST*>(reinterpret_cast<const BYTE*>(lpMsg) +
-                                                                             sizeof(PMSG_MASTER_SKILL_LIST_SEND) +
-                                                                             (sizeof(PMSG_MASTER_SKILL_LIST) * n));
-        skills.push_back({ lpInfo->SkillIndex, lpInfo->SkillLevel, lpInfo->MainValue, lpInfo->NextValue });
+        skills.push_back({row.index, row.level, row.value, row.nextValue});
     }
     UI::Hud::ReplaceMasterSkills(Hero->Class, skills);
 
@@ -4190,13 +4200,12 @@ void ReceiveMagicFinish(const BYTE* ReceiveBuffer)
     case AT_SKILL_ATT_UP_OURFORCES:
         UnRegisterBuff(eBuff_Att_up_Ourforces, o);
         break;
+    // Only the base skills: their master versions never add the base buff (ReceiveMagic), and the server ends the
+    // master buffs (153, 154, 155) itself.
     case AT_SKILL_HP_UP_OURFORCES:
-    case AT_SKILL_HP_UP_OURFORCES_STR:
         UnRegisterBuff(eBuff_Hp_up_Ourforces, o);
         break;
     case AT_SKILL_DEF_UP_OURFORCES:
-    case AT_SKILL_DEF_UP_OURFORCES_STR:
-    case AT_SKILL_DEF_UP_OURFORCES_MASTERY:
         UnRegisterBuff(eBuff_Def_up_Ourforces, o);
         break;
     case AT_SKILL_ALICE_THORNS:
@@ -5332,18 +5341,18 @@ BOOL ReceiveMagic(const BYTE* ReceiveBuffer, int Size, BOOL bEncrypted)
             CreateEffect(BITMAP_LIGHT_RED, _pObj->Position, _pObj->Angle, _pObj->Light, 1, _pObj, -1, 0, 0, 0, 1.5f);
         }
 
+        // The master skills' versions add no buff here: their buff is one of their own, which the server sends
+        // (Increase Health strengthened 155, Increase Block 153 and 154). The base buff next to it showed a second
+        // icon for one cast until the next map change.
         switch (MagicNumber)
         {
         case AT_SKILL_ATT_UP_OURFORCES:
             g_CharacterRegisterBuff(_pObj, eBuff_Att_up_Ourforces);
             break;
         case AT_SKILL_HP_UP_OURFORCES:
-        case AT_SKILL_HP_UP_OURFORCES_STR:
             g_CharacterRegisterBuff(_pObj, eBuff_Hp_up_Ourforces);
             break;
         case AT_SKILL_DEF_UP_OURFORCES:
-        case AT_SKILL_DEF_UP_OURFORCES_STR:
-        case AT_SKILL_DEF_UP_OURFORCES_MASTERY:
             g_CharacterRegisterBuff(_pObj, eBuff_Def_up_Ourforces);
             break;
         }
@@ -10249,6 +10258,24 @@ void ReceiveChatRoomInviteResult(const BYTE* ReceiveBuffer)
     };
 }
 
+// Selects the skill on the first bound key from 1 to 5 (#1166). The skill at index 0 of the server's list,
+// which stays selected otherwise, may sit on keys 6 to 0 and flip the HUD to that row on every login.
+static void SelectFirstRowSkill()
+{
+    namespace Hotkeys = GameLogic::Skills::HotkeyConfiguration;
+    std::array<int, Hotkeys::HotkeyCount> skillIndexOfHotkey{};
+    for (int hotkey = 0; hotkey < Hotkeys::HotkeyCount; ++hotkey)
+    {
+        skillIndexOfHotkey[hotkey] = UI::Hud::GetSkillHotkey(hotkey);
+    }
+
+    const int skillIndex = Hotkeys::InitialSkillIndex(skillIndexOfHotkey);
+    if (skillIndex != Hotkeys::NoSkillIndex)
+    {
+        Hero->CurrentSkill = static_cast<BYTE>(skillIndex);
+    }
+}
+
 void ReceiveOption(const BYTE* ReceiveBuffer)
 {
     auto Data = (LPPRECEIVE_OPTION)ReceiveBuffer;
@@ -10276,6 +10303,7 @@ void ReceiveOption(const BYTE* ReceiveBuffer)
             }
         }
     }
+    SelectFirstRowSkill();
 
     UI::Options::ApplySaved((Data->GameOption & AUTOATTACK_ON) == AUTOATTACK_ON,
                             (Data->GameOption & WHISPER_SOUND_ON) == WHISPER_SOUND_ON,
@@ -13741,7 +13769,7 @@ static void ProcessPacket(const BYTE* ReceiveBuffer, int32_t Size)
             Receive_Master_LevelGetSkill(ReceiveBuffer);
             break;
         case 0x53:
-            Receive_Master_SetSkillList(reinterpret_cast<const PMSG_MASTER_SKILL_LIST_SEND*>(ReceiveBuffer));
+            Receive_Master_SetSkillList(std::span<const BYTE>(ReceiveBuffer, static_cast<std::size_t>(Size)));
             break;
         }
         break;
@@ -15485,9 +15513,23 @@ void ClearBuffLogicalEffect(eBuffState buff, OBJECT* o)
     }
 }
 
+// The light of a version of Increase Health or Increase Block (Buffs.json families) is its base buff's.
+static eBuffState PartyBuffLight(eBuffState buff)
+{
+    if (GameLogic::Buffs::IsIncreaseHealth(buff))
+    {
+        return eBuff_Hp_up_Ourforces;
+    }
+    if (GameLogic::Buffs::IsIncreaseBlock(buff))
+    {
+        return eBuff_Def_up_Ourforces;
+    }
+    return buff;
+}
+
 void InsertBuffPhysicalEffect(eBuffState buff, OBJECT* o)
 {
-    switch (buff)
+    switch (PartyBuffLight(buff))
     {
     case eBuff_CursedTempleProdection:
     {
@@ -15694,7 +15736,7 @@ void InsertBuffPhysicalEffect(eBuffState buff, OBJECT* o)
 
 void ClearBuffPhysicalEffect(eBuffState buff, OBJECT* o)
 {
-    switch (buff)
+    switch (PartyBuffLight(buff))
     {
     case eBuff_CursedTempleProdection:
     {
