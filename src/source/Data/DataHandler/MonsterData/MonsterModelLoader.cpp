@@ -46,7 +46,8 @@ using Data::Paths::ToLoaderPath;
 // The slots whose file was missing on this map (IsFileMissing).
 std::set<int> g_missingFiles;
 
-// AccessModel's folder ("Data\Monster\") and file name without ".bmd".
+// AccessModel's folder ("Data\Monster\") and file name without ".bmd" or ".glb": it opens the .glb of that name
+// when there is one, as for any model, and remembers the file.
 bool OpenFile(int slot, const std::string& file)
 {
     const std::wstring path = ToLoaderPath(file);
@@ -180,13 +181,18 @@ void SetMeshValues(BMD& target, const MonsterModelDefinition& model)
 {
     if (model.headBone)
     {
-        target.BoneHead = *model.headBone;
+        target.BoneHead =
+            model.headBone->IsName() ? target.FindBoneOrRoot(model.headBone->name) : model.headBone->number;
+    }
+    else if (const int head = target.FindAttachment("head"); head >= 0)
+    {
+        target.BoneHead = head;
     }
     if (model.streamMesh)
     {
-        target.StreamMesh = static_cast<char>(*model.streamMesh);
+        target.StreamMesh = static_cast<char>(std::min(target.MeshOf(*model.streamMesh), 127));
     }
-    for (const int mesh : model.noneBlendMeshes)
+    for (const int mesh : target.MeshesOf(model.noneBlendMeshes))
     {
         if (mesh < target.NumMeshs)
         {
@@ -248,11 +254,12 @@ bool Open(int slot)
     // A monster model the model file table names is drawn from its glTF binary (with the BMD's actions);
     // otherwise, or when the file is refused, from the BMD.
     const Data::Models::ModelFiles& modelFiles = Data::Models::GetModelFileTable();
-    // The file may order its bones differently, so the head bone is found by the BMD bone's name.
+    // The file may order its bones differently, so a head bone by number is found by the BMD bone's name.
     std::string headBoneName;
-    if (model->headBone && *model->headBone >= 0 && *model->headBone < target.NumBones)
+    if (model->headBone && !model->headBone->IsName() && model->headBone->number >= 0 &&
+        model->headBone->number < target.NumBones)
     {
-        const char* name = target.Bones[*model->headBone].Name;
+        const char* name = target.Bones[model->headBone->number].Name;
         headBoneName.assign(name, strnlen(name, sizeof(target.Bones[0].Name)));
     }
     const bool fromModelFile = monsterRange && Data::Models::ApplyModelFile(target, slot, modelFiles);

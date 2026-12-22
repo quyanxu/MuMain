@@ -36,6 +36,7 @@
 #include "Data/GameConfig/GameConfig.h"
 #include "UI/Core/UIManager.h"
 #include "Render/Textures/ZzzOpenglUtil.h"
+#include "Render/Textures/TexturePack.h"
 #include "Render/Textures/ZzzTexture.h"
 #include "Render/Renderer/MuRenderer.h"
 #include "Render/PostProcessing/RenderScale.h"
@@ -2099,6 +2100,40 @@ static std::string OpenContent()
     return root;
 }
 
+// The content folders read before the game's own files: the texture pack the player chose, then the client's
+// mounts (config.ini [Content] Mounts, Override by default). Returns the line for the error report.
+static std::string MountContent(const GameConfig& config)
+{
+    std::vector<Content::Mount> mounts;
+    std::string problem;
+    if (const auto pack = Render::Textures::TexturePack::MountOf(config.GetTexturePack(), &problem))
+    {
+        mounts.push_back(*pack);
+    }
+    else if (!problem.empty())
+    {
+        mu::log::Get("render")->warn("Texture pack not used, the original textures stay: {}", problem);
+    }
+    std::vector<std::string> rejected;
+    for (Content::Mount& mount :
+         Content::MountsFromText(mu_wchar_to_utf8(config.GetContentMounts().c_str()), &rejected))
+    {
+        mounts.push_back(std::move(mount));
+    }
+    for (const std::string& entry : rejected)
+    {
+        mu::log::Get("core")->warn("Content mount not used, not a content folder: {}", entry);
+    }
+    Content::SetMounts(mounts);
+
+    std::string line;
+    for (const Content::Mount& mount : Content::Mounts())
+    {
+        line += (line.empty() ? "" : ", ") + mount.folder + (mount.at.empty() ? "" : " at " + mount.at);
+    }
+    return line.empty() ? "none" : line;
+}
+
 // The language the player reads: SetLocale falls back to en for a locale it doesn't know.
 static Core::Log::ReadingLanguage::State CurrentReadingLanguage()
 {
@@ -2212,6 +2247,8 @@ bool StartClient(char* szCmdLine)
 
     // Load game settings from INI file first
     GameConfig::GetInstance().Load();
+    const std::string mounts = MountContent(GameConfig::GetInstance());
+    g_ErrorReport.Write(L"> Content mounts: %hs\r\n", mounts.c_str());
 
     // The animation task pool is off unless config.ini or the command line turns it on.
     if (GameConfig::GetInstance().GetEnableAnimationTaskPool() || wcsstr(GetCommandLineW(), L"--enable-taskpool"))
@@ -2379,7 +2416,6 @@ bool StartClient(char* szCmdLine)
     Bitmaps.UpdateTextureFiltering();
     // Also before the first texture loads: the pack is read once, so a new choice takes effect after a
     // restart.
-    Bitmaps.SetTexturePack(GameConfig::GetInstance().GetTexturePack());
 
 #ifdef _WIN32
     // Expose SDL's native handles for remaining Windows integrations, including

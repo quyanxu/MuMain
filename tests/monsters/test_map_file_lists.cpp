@@ -158,6 +158,57 @@ std::optional<std::string> StoredName(const std::wstring& gameName)
     return found == StoredNames().end() ? std::nullopt : std::optional<std::string>(found->second);
 }
 
+// A shipped-whole folder's files as the game reads them: each file once, from the first mount that has it
+// (docs/content-access.md, "Mounts"), so an override ships in place of the file it replaces.
+Files WholeFolderFiles(std::string_view folder)
+{
+    const std::string prefix = Lower(std::string(folder) + "/");
+    // The stored path a mount would hold a logical path at, in lower case; nullopt when the mount is not over it.
+    const auto inMount = [](const Content::Mount& mount, const std::string& logical) -> std::optional<std::string>
+    {
+        const std::string at = Lower(mount.at);
+        if (at.empty())
+            return Lower(mount.folder) + "/" + logical;
+        if (logical.starts_with(at + "/"))
+            return Lower(mount.folder) + logical.substr(at.size());
+        return std::nullopt;
+    };
+    // The logical paths under the folder: the client's own files and those the mounts add.
+    std::set<std::string> logical;
+    for (const auto& [lower, stored] : StoredNames())
+    {
+        if (lower.starts_with(prefix))
+            logical.insert(lower);
+        for (const Content::Mount& mount : Content::Mounts())
+        {
+            const std::string root = Lower(mount.folder) + "/";
+            const std::string at = Lower(mount.at);
+            if (lower.starts_with(root))
+            {
+                const std::string name = at.empty() ? lower.substr(root.size()) : at + "/" + lower.substr(root.size());
+                if (name.starts_with(prefix))
+                    logical.insert(name);
+            }
+        }
+    }
+    Files files;
+    for (const std::string& name : logical)
+    {
+        std::optional<std::string> chosen;
+        for (const Content::Mount& mount : Content::Mounts())
+        {
+            const std::optional<std::string> stored = inMount(mount, name);
+            if (!chosen && stored && StoredNames().contains(*stored))
+                chosen = StoredNames().at(*stored);
+        }
+        if (!chosen && StoredNames().contains(name))
+            chosen = StoredNames().at(name);
+        if (chosen)
+            files.insert(*chosen);
+    }
+    return files;
+}
+
 // The images the interface documents and style sheets name outside their own folder (the login logos, the siege map),
 // as the game stores them: a .jpg as .OZJ, a .tga as .OZT.
 Files InterfaceReferences()
@@ -437,12 +488,7 @@ Lists RecordLists()
     recorder.KeepAsShared();
     for (const std::string_view folder : WholeFolders)
     {
-        const std::string prefix = Lower(std::string(folder) + "/");
-        for (const auto& [lower, stored] : StoredNames())
-        {
-            if (lower.starts_with(prefix))
-                lists.shared.insert(stored);
-        }
+        lists.shared.merge(WholeFolderFiles(folder));
     }
     lists.shared.merge(InterfaceReferences());
 
@@ -566,7 +612,7 @@ TEST_CASE("the per-map file lists name what the game reads at start-up, on each 
     // Named by a document of every map's interface (siege_warfare.rml).
     CHECK(lists.shared.contains("Data/World31/map1.OZJ"));
     // The monsters the server spawns on the map: Lorencia's Spider.
-    CHECK(lists.maps.at(0).contains("Data/Monster/Monster10.bmd"));
+    CHECK(lists.maps.at(0).contains("Data/Monster/Monster10.glb"));
     // A monster's files are listed wherever it spawns: the Golden Budge Dragon of the invasions (43).
     CHECK_FALSE(lists.monsters.at(43).empty());
     // Each event state adds its own terrain: the siege, Crywolf occupied and at war, Kanturu's tower won.
@@ -575,8 +621,8 @@ TEST_CASE("the per-map file lists name what the game reads at start-up, on each 
     CHECK(lists.maps.at(WD_34CRYWOLF_1ST).contains("Data/World35/EncTerrain352.att"));
     CHECK(lists.maps.at(WD_39KANTURU_3RD).contains("Data/World40/EncTerrain401.att"));
     // The flying creatures a later frame opens: the event dragons over any map, Kalima's Bahamut.
-    CHECK(lists.shared.contains("Data/Monster/Monster32.bmd"));
-    CHECK(lists.maps.at(WD_24HELLAS).contains("Data/Monster/Monster34.bmd"));
+    CHECK(lists.shared.contains("Data/Monster/Monster32.glb"));
+    CHECK(lists.maps.at(WD_24HELLAS).contains("Data/Monster/Monster34.glb"));
     // Every improved player model, whichever player models the saved settings choose.
     const auto improved = [](const std::string& file) { return file.starts_with("Data/Player/Updated/"); };
     CHECK(std::ranges::count_if(lists.shared, improved) ==

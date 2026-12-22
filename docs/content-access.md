@@ -101,6 +101,45 @@ it to `Content::Open`. The error report then names the folder in its `> Content:
   `SDL_StorageInterface` that implements `ready`, `enumerate`, `info` and `read_file`. Nothing
   else in the game changes.
 
+### Mounts
+
+Content is one tree with mounts over it, as a virtual file system keeps its search path. A mount
+(`Content::Mount`) is a folder of the content whose files are read in place of the content's own
+below a mount point: `{"Override", ""}` covers the whole content, so `Override/Data/Player/player.glb`
+is read for `Data/Player/player.glb`; `{"Data/TexturePacks/hd", "Data"}` covers `Data`.
+
+- Mounts are read in order, the first one first; a file a mount lacks comes from the next, then
+  from the content itself. A mount holds only what it changes or adds.
+- Names match in any case on either side.
+- `List` gives the files of every mount once, the first one's spelling winning.
+- A mount can't take a file away.
+- `Content::Stack(path)` names every copy of a file, the one read first first, and
+  `Content::ReadStored` reads one of them exactly. The texture loader uses them to fall back to the
+  next copy when one does not decode.
+- A read is recorded (the file lists, the content audit) under the path the file is stored at, the
+  mount's folder included, so a port ships `Override/...` like any other file.
+
+At startup, once `config.ini` is read, the game mounts, in this order:
+
+1. the texture pack the player chose in the options (`Data/TexturePacks/<name>` at `Data`);
+2. the client's mounts, `[Content] Mounts` in `config.ini`: entries separated by `,`, each
+   `folder` (over the whole content) or `folder@at`. The default is `Override`. The game reads
+   this setting and never writes it back.
+
+The error report names them in its `> Content mounts:` line.
+
+`Override` is where a fork or a mod puts the files it changes, laid out like the client folder,
+leaving the shipped ones as they are, so a newer client brings no conflicts in them. When a shipped
+file changes, its override still wins; whoever keeps the override remakes it from the new file.
+`src/bin/Override/Bases.json` records the git blob hash of each shipped file an override replaces, and
+the static check `tests/check_override_bases.py` fails when one of them changed, is gone, or is not
+recorded. After remaking the override, `python tests/check_override_bases.py . --update` records the
+new hashes. A file only the override has needs no record. A client without an `Override` folder
+passes.
+
+Content starts with `DefaultMounts()` (`Override`), so tests and tools read through the same
+mounts as the game unless they set others.
+
 If nothing is opened (some tests and tools), content is read relative to the working directory.
 Names still match in any case there, but a folder is listed again on every lookup that misses,
 because a test may have changed the working directory.
