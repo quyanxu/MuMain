@@ -3,6 +3,7 @@
 #include "doctest.h"
 
 #include "ItemModelDatabaseScope.h"
+#include "ShippedContent.h"
 #include "TestFiles.h"
 #include "TestModelSlots.h"
 #include "../render/BmdModulusTestEncryption.h"
@@ -93,14 +94,22 @@ struct ShippedRenderStylesScope
     ShippedRenderStylesScope& operator=(const ShippedRenderStylesScope&) = delete;
 };
 
+// The models as the game reads them, a mount's copies merged in.
 const ItemModelDataLoadResult& ShippedModels()
+{
+    static const ItemModelDataLoadResult result = ShippedContent::ItemModels();
+    return result;
+}
+
+// The model files as they are stored, no mount's copy over them: what the writer writes them as.
+const ItemModelDataLoadResult& StoredModels()
 {
     static const ItemModelDataLoadResult result = LoadItemModelDataDirectory(ModelDirectory);
     return result;
 }
 
 // The models need the entries of their numbers in the item files to be saved.
-const ItemDataLoadResult& ShippedItems()
+const ItemDataLoadResult& StoredItems()
 {
     static const ItemDataLoadResult result = LoadItemDataDirectory(DataDirectory / "Items");
     return result;
@@ -128,15 +137,20 @@ std::string ToLower(std::string text)
     return text;
 }
 
-// The file the game reads for a texture of a model, in lower case. Empty for
+// The files the game reads for a texture of a model, in lower case. Empty for
 // textures the game does not load: hidden ones and other file types.
-std::string GetStoredTextureName(const std::string& texture)
+std::vector<std::string> GetStoredTextureNames(const std::string& texture)
 {
     if (IsHiddenTexture(texture))
     {
         return {};
     }
-    return ToLower(GetStoredTextureFileName(texture).value_or(""));
+    std::vector<std::string> names = GetStoredTextureFileNames(texture);
+    for (std::string& name : names)
+    {
+        name = ToLower(name);
+    }
+    return names;
 }
 
 // The files of a folder below Data/ in lower case, because the game finds
@@ -155,10 +169,14 @@ const std::set<std::string>& GetFolderFiles(const std::string& folder)
     return entry->second;
 }
 
-bool IsInFolders(const std::string& storedName, const std::vector<std::string>& folders)
+bool IsInFolders(const std::vector<std::string>& storedNames, const std::vector<std::string>& folders)
 {
     return std::any_of(folders.begin(), folders.end(),
-                       [&](const std::string& folder) { return GetFolderFiles(folder).contains(storedName); });
+                       [&](const std::string& folder)
+                       {
+                           return std::ranges::any_of(storedNames, [&](const std::string& name)
+                                                      { return GetFolderFiles(folder).contains(name); });
+                       });
 }
 
 // Opens a model file as the game does: a .glb from itself alone, a .bmd with BMD::Open2.
@@ -198,8 +216,8 @@ std::vector<std::string> FindTexturesOutsideFolders(const ItemModelDefinition& m
     for (size_t mesh = 0; mesh < textures.size(); ++mesh)
     {
         const std::string& texture = textures[mesh];
-        const std::string storedName = GetStoredTextureName(texture);
-        if (!storedName.empty() && !IsInFolders(storedName, model.textureFolders))
+        const std::vector<std::string> storedNames = GetStoredTextureNames(texture);
+        if (!storedNames.empty() && !IsInFolders(storedNames, model.textureFolders))
         {
             missing.push_back("mesh " + std::to_string(mesh) + ": " + texture);
         }
@@ -229,10 +247,10 @@ TEST_CASE("Shipped item model files are in the written format [data][items]")
     {
         const std::string fileName = GetItemGroupFileName(group);
         INFO(fileName);
-        CHECK(WriteItemModelGroupJson(group, ShippedModels().models) ==
+        CHECK(WriteItemModelGroupJson(group, StoredModels().models) ==
               TestFiles::ReadWholeFile(ModelDirectory / fileName));
     }
-    CHECK(WriteSharedItemModelsJson(ShippedModels().sharedModels) ==
+    CHECK(WriteSharedItemModelsJson(StoredModels().sharedModels) ==
           TestFiles::ReadWholeFile(ModelDirectory / SharedItemModelsFileName));
     // The item editor writes the glow colors too.
     CHECK(Data::Effects::WriteGlowColorsJson(ShippedGlowColors().colors) ==
@@ -244,8 +262,8 @@ TEST_CASE("Shipped item model files are in the written format [data][items]")
 TEST_CASE("Saving the shipped item models from the model database gives the shipped files [data][items]")
 {
     ItemModelDatabase database;
-    database.Build(ShippedModels().models, Data::Effects::GlowColorList{});
-    const ItemDataLoadResult items = LoadItemDataDirectory(DataDirectory / "Items");
+    database.Build(StoredModels().models, Data::Effects::GlowColorList{});
+    const ItemDataLoadResult items = StoredItems();
     REQUIRE_FALSE(HasFatal(items.issues));
     const std::filesystem::path folder =
         std::filesystem::temp_directory_path() / ("mu_test_item_models_" + std::to_string(std::random_device{}()));
@@ -274,18 +292,18 @@ TEST_CASE("Saving the shipped item models from the model database gives the ship
 TEST_CASE("Saving writes the shared model file only when it changed [data][items]")
 {
     ItemModelDatabase database;
-    database.Build(ShippedModels().models, Data::Effects::GlowColorList{});
+    database.Build(StoredModels().models, Data::Effects::GlowColorList{});
     const std::filesystem::path folder =
         std::filesystem::temp_directory_path() / ("mu_test_item_models_" + std::to_string(std::random_device{}()));
-    ItemModelSave models{folder / "Models", database.GetAllSlots(), {}, ShippedModels().sharedModels, false};
+    ItemModelSave models{folder / "Models", database.GetAllSlots(), {}, StoredModels().sharedModels, false};
 
     std::vector<ItemDataIssue> issues;
-    CHECK(SaveItemAndModelDataDirectories(folder / "Items", ShippedItems().items, models, issues) ==
+    CHECK(SaveItemAndModelDataDirectories(folder / "Items", StoredItems().items, models, issues) ==
           ItemDataSaveResult::Saved);
     CHECK_FALSE(std::filesystem::exists(folder / "Models" / SharedItemModelsFileName));
 
     models.sharedModelsChanged = true;
-    CHECK(SaveItemAndModelDataDirectories(folder / "Items", ShippedItems().items, models, issues) ==
+    CHECK(SaveItemAndModelDataDirectories(folder / "Items", StoredItems().items, models, issues) ==
           ItemDataSaveResult::Saved);
     CHECK(TestFiles::ReadWholeFile(folder / "Models" / SharedItemModelsFileName) ==
           TestFiles::ReadWholeFile(ModelDirectory / SharedItemModelsFileName));
@@ -299,7 +317,7 @@ TEST_CASE("Saving writes the shared model file only when it changed [data][items
 TEST_CASE("Saving writes only the model files of the given groups [data][items]")
 {
     ItemModelDatabase database;
-    database.Build(ShippedModels().models, Data::Effects::GlowColorList{});
+    database.Build(StoredModels().models, Data::Effects::GlowColorList{});
     const std::filesystem::path folder =
         std::filesystem::temp_directory_path() / ("mu_test_item_models_" + std::to_string(std::random_device{}()));
     constexpr int SavedGroup = 4;
@@ -307,7 +325,7 @@ TEST_CASE("Saving writes only the model files of the given groups [data][items]"
     groups.set(SavedGroup);
 
     std::vector<ItemDataIssue> issues;
-    CHECK(SaveItemAndModelDataDirectories(folder / "Items", ShippedItems().items,
+    CHECK(SaveItemAndModelDataDirectories(folder / "Items", StoredItems().items,
                                           {folder / "Models", database.GetAllSlots(), groups},
                                           issues) == ItemDataSaveResult::Saved);
     for (int group = 0; group < MAX_ITEM_TYPE; ++group)
@@ -1001,7 +1019,7 @@ TEST_CASE("Every texture of a shipped item model is a .jpg or .tga texture or hi
         for (const std::string& texture : ReadMeshTextures(model))
         {
             INFO("(" << model.group << "," << model.number << ") " << model.file << " " << texture);
-            CHECK((IsHiddenTexture(texture) || GetStoredTextureFileName(texture).has_value()));
+            CHECK((IsHiddenTexture(texture) || !GetStoredTextureFileNames(texture).empty()));
         }
     }
 }

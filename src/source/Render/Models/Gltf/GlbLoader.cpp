@@ -5,8 +5,10 @@
 #include "Core/Content/ContentStore.h"
 #include "Core/Math/ZzzMathLib.h"
 #include "Core/Utilities/Log/MuLogger.h"
+#include "Core/Text/Utf8.h"
 #include "Render/Models/Gltf/SkinnedModel.h"
 #include "Render/Models/ZzzBMD.h"
+#include "Render/Textures/TextureForms.h"
 
 #include "cgltf/cgltf.h"
 #include "json.hpp"
@@ -17,6 +19,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -256,6 +259,33 @@ std::string_view MaterialNameOf(const cgltf_primitive& primitive)
                                                           : std::string_view();
 }
 
+// An image a material can use: one the file carries (a buffer view) or one it links to (a uri).
+const cgltf_image* UsableImage(const cgltf_texture* texture)
+{
+    return texture && texture->image && (texture->image->buffer_view || texture->image->uri) ? texture->image : nullptr;
+}
+
+// The image of a material's base colour texture, nullptr without one (or without a material).
+const cgltf_image* BaseColorImageOf(const cgltf_material* material)
+{
+    if (!material || !material->has_pbr_metallic_roughness)
+    {
+        return nullptr;
+    }
+    return UsableImage(material->pbr_metallic_roughness.base_color_texture.texture);
+}
+
+// An image's uri with its %-escapes decoded (glTF uris are URI references).
+std::string DecodedUri(const char* uri)
+{
+    std::string decoded = uri;
+    cgltf_decode_uri(decoded.data());
+    decoded.resize(std::strlen(decoded.c_str()));
+    return decoded;
+}
+
+// The texture name of a mesh: its extras.texture (as a BMD names it), else the name the game asks for its linked
+// base colour image (x.png: "x.tga").
 std::string TextureNameOf(const cgltf_data* data, const cgltf_primitive& primitive)
 {
     for (const cgltf_extras* extras :
@@ -275,46 +305,33 @@ std::string TextureNameOf(const cgltf_data* data, const cgltf_primitive& primiti
             }
         }
     }
-    return {};
+    const cgltf_image* image = BaseColorImageOf(primitive.material);
+    if (!image || image->buffer_view || !image->uri)
+    {
+        return {};
+    }
+    const std::string uri = DecodedUri(image->uri);
+    const std::size_t slash = uri.find_last_of("/\\");
+    const std::string file = slash == std::string::npos ? uri : uri.substr(slash + 1);
+    const std::optional<std::wstring> asked = Render::Textures::AskedNameOf(Core::Text::FromUtf8(file));
+    return asked ? Core::Text::ToUtf8(asked->c_str()) : std::string();
 }
 
-// The image of a primitive's base colour texture when the file carries it
-// (a buffer view, not an external file), else nullptr.
-const cgltf_image* EmbeddedBaseColorImageOf(const cgltf_primitive& primitive)
-{
-    const cgltf_material* material = primitive.material;
-    if (!material || !material->has_pbr_metallic_roughness)
-    {
-        return nullptr;
-    }
-    const cgltf_texture* texture = material->pbr_metallic_roughness.base_color_texture.texture;
-    if (!texture || !texture->image || !texture->image->buffer_view)
-    {
-        return nullptr;
-    }
-    return texture->image;
-}
-
-// The material's embedded normal map and its scale; image nullptr when it has none.
-struct EmbeddedNormalMap
+// The material's normal map and its scale; image nullptr when it has none.
+struct NormalMapImage
 {
     const cgltf_image* image = nullptr;
     float scale = 1.f;
 };
 
-EmbeddedNormalMap EmbeddedNormalMapOf(const cgltf_primitive& primitive)
+NormalMapImage NormalMapImageOf(const cgltf_material* material)
 {
-    const cgltf_material* material = primitive.material;
     if (!material)
     {
         return {};
     }
-    const cgltf_texture* texture = material->normal_texture.texture;
-    if (!texture || !texture->image || !texture->image->buffer_view)
-    {
-        return {};
-    }
-    return {texture->image, material->normal_texture.scale};
+    const cgltf_image* image = UsableImage(material->normal_texture.texture);
+    return image ? NormalMapImage{image, material->normal_texture.scale} : NormalMapImage{};
 }
 
 // Every component of an accessor as floats (sparse data applied, normalised
@@ -909,7 +926,13 @@ private:
             reason = "a mesh has a negative weight";
             return false;
         }
-        if (EmbeddedNormalMapOf(primitive).image && !ReadTangents(primitive, vertexCount, out, reason))
+        // A normal map, of the default material or of a variant's, needs the tangents.
+        bool normalMapped = NormalMapImageOf(primitive.material).image != nullptr;
+        for (cgltf_size m = 0; m < primitive.mappings_count; ++m)
+        {
+            normalMapped = normalMapped || NormalMapImageOf(primitive.mappings[m].material).image != nullptr;
+        }
+        if (normalMapped && !ReadTangents(primitive, vertexCount, out, reason))
         {
             return false;
         }
@@ -1221,8 +1244,9 @@ private:
         return out;
     }
 
-    // The index in SkinnedModel::images of an embedded image, copied there on first use.
-    int EmbeddedImageIndex(const cgltf_image* image, std::unordered_map<const cgltf_image*, int>& indices) const
+    // The index in SkinnedModel::images of an image, copied there on first use; -1 for none, or for a link that
+    // leads to no texture (logged once, its meshes keep the texture they have).
+    int ImageIndex(const cgltf_image* image, std::unordered_map<const cgltf_image*, int>& indices) const
     {
         if (!image)
         {
@@ -1233,28 +1257,59 @@ private:
         {
             return found->second;
         }
-        const cgltf_buffer_view* view = image->buffer_view;
-        const auto* bytes = view->data           ? static_cast<const std::uint8_t*>(view->data)
-                            : view->buffer->data ? static_cast<const std::uint8_t*>(view->buffer->data) + view->offset
-                                                 : nullptr;
-        EmbeddedImage embedded;
-        embedded.name = image->name ? image->name : "image" + std::to_string(image - data_->images);
-        embedded.mimeType = image->mime_type ? image->mime_type : "";
-        if (bytes)
+        ModelImage copied;
+        copied.name = image->name ? image->name : "image" + std::to_string(image - data_->images);
+        copied.mimeType = image->mime_type ? image->mime_type : "";
+        if (const cgltf_buffer_view* view = image->buffer_view)
         {
-            embedded.bytes.assign(bytes, bytes + view->size);
+            const auto* bytes = view->data ? static_cast<const std::uint8_t*>(view->data)
+                                : view->buffer->data
+                                    ? static_cast<const std::uint8_t*>(view->buffer->data) + view->offset
+                                    : nullptr;
+            if (bytes)
+            {
+                copied.bytes.assign(bytes, bytes + view->size);
+            }
+        }
+        else
+        {
+            std::string reason;
+            std::optional<std::wstring> file = LinkedTextureOf(file_, image->uri, reason);
+            if (!file)
+            {
+                MU_LOG_WARN(mu::log::Get("render"), "Image {} of {} is not used, {} ({}).", copied.name,
+                            file_.generic_string(), reason, image->uri);
+                indices.emplace(image, -1);
+                return -1;
+            }
+            copied.file = std::move(*file);
         }
         const int index = static_cast<int>(skinned_->images.size());
-        skinned_->images.push_back(std::move(embedded));
+        skinned_->images.push_back(std::move(copied));
         indices.emplace(image, index);
         return index;
     }
 
-    // A primitive's normal map, its image copied into SkinnedModel::images on first use.
-    NormalMap NormalMapOf(const cgltf_primitive& primitive, std::unordered_map<const cgltf_image*, int>& indices) const
+    // A material's images, copied into SkinnedModel::images on first use.
+    MeshMaterial MaterialOf(const cgltf_material* material, std::unordered_map<const cgltf_image*, int>& indices) const
     {
-        const EmbeddedNormalMap map = EmbeddedNormalMapOf(primitive);
-        return {EmbeddedImageIndex(map.image, indices), map.scale};
+        const NormalMapImage normal = NormalMapImageOf(material);
+        return {ImageIndex(BaseColorImageOf(material), indices), {ImageIndex(normal.image, indices), normal.scale}};
+    }
+
+    // Records the materials the file's variants give mesh `mesh` of LOD `lod` (MaterialVariant), from its
+    // primitive's KHR_materials_variants mappings.
+    void AddVariantMaterials(const cgltf_primitive& primitive, int lod, int mesh,
+                             std::unordered_map<const cgltf_image*, int>& indices) const
+    {
+        for (cgltf_size m = 0; m < primitive.mappings_count; ++m)
+        {
+            const cgltf_material_mapping& mapping = primitive.mappings[m];
+            if (mapping.variant < skinned_->variants.size())
+            {
+                skinned_->variants[mapping.variant].meshes[{lod, mesh}] = MaterialOf(mapping.material, indices);
+            }
+        }
     }
 
     // The coarser LODs' meshes into SkinnedModel::lods.
@@ -1284,8 +1339,10 @@ private:
                 }
                 mesh.triangles = part.triangles;
                 mesh.texture = part.texture;
-                mesh.image = EmbeddedImageIndex(EmbeddedBaseColorImageOf(*part.primitive), imageIndices);
-                mesh.normalMap = NormalMapOf(*part.primitive, imageIndices);
+                const MeshMaterial material = MaterialOf(part.primitive->material, imageIndices);
+                mesh.image = material.image;
+                mesh.normalMap = material.normalMap;
+                AddVariantMaterials(*part.primitive, static_cast<int>(lod) + 1, static_cast<int>(i), imageIndices);
             }
         }
     }
@@ -1385,6 +1442,13 @@ private:
         skinned_->meshNormalMaps.assign(meshCount, NormalMap{});
         skinned_->meshNormalTextures.assign(meshCount, BITMAP_UNKNOWN);
         std::unordered_map<const cgltf_image*, int> imageIndices;
+        // KHR_materials_variants: the variants by name (an unnamed one "variant<index>"); the meshes fill them.
+        skinned_->variants.resize(data_->variants_count);
+        for (cgltf_size v = 0; v < data_->variants_count; ++v)
+        {
+            skinned_->variants[v].name =
+                data_->variants[v].name ? data_->variants[v].name : "variant" + std::to_string(v);
+        }
         for (int i = 0; i < meshCount; ++i)
         {
             const MeshPart& part = parts_[i];
@@ -1437,8 +1501,10 @@ private:
             }
 
             std::snprintf(textures[i].FileName, sizeof(textures[i].FileName), "%s", part.texture.c_str());
-            skinned_->meshImages[i] = EmbeddedImageIndex(EmbeddedBaseColorImageOf(*part.primitive), imageIndices);
-            skinned_->meshNormalMaps[i] = NormalMapOf(*part.primitive, imageIndices);
+            const MeshMaterial material = MaterialOf(part.primitive->material, imageIndices);
+            skinned_->meshImages[i] = material.image;
+            skinned_->meshNormalMaps[i] = material.normalMap;
+            AddVariantMaterials(*part.primitive, 0, static_cast<int>(i), imageIndices);
             TextureScriptParsing script;
             mesh.m_csTScript = nullptr;
             if (script.parsingTScriptA(textures[i].FileName))
@@ -1502,6 +1568,39 @@ bool LoadIntoBmd(BMD& model, const std::filesystem::path& file, const std::map<i
     return false;
 }
 } // namespace
+
+std::optional<std::wstring> LinkedTextureOf(const std::filesystem::path& modelFile, const char* uri,
+                                            std::string& reason)
+{
+    const std::string decoded = DecodedUri(uri);
+    if (decoded.empty() || decoded.find(':') != std::string::npos || decoded.front() == '/' || decoded.front() == '\\')
+    {
+        reason = "its uri is no relative path";
+        return std::nullopt;
+    }
+    std::string relative = decoded;
+    std::replace(relative.begin(), relative.end(), '\\', '/');
+    // Game paths name folders with '\', which is no separator outside Windows.
+    std::wstring model = modelFile.wstring();
+    std::replace(model.begin(), model.end(), L'\\', L'/');
+    const std::filesystem::path linked =
+        (std::filesystem::path(model).parent_path() /
+         std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(relative.data()), relative.size())))
+            .lexically_normal();
+    if (modelFile.is_relative() && (linked.empty() || *linked.begin() == ".."))
+    {
+        reason = "its uri leads out of the game's files";
+        return std::nullopt;
+    }
+    std::wstring file = linked.wstring();
+    std::replace(file.begin(), file.end(), L'/', L'\\');
+    std::optional<std::wstring> asked = Render::Textures::AskedNameOf(file);
+    if (!asked)
+    {
+        reason = "it links a file that is no texture (.jpg, .png, .OZJ or .OZT)";
+    }
+    return asked;
+}
 
 bool LoadGlbIntoBmd(BMD& model, const std::filesystem::path& file,
                     const std::map<int, Data::Models::ActionClip>& actions, std::string& reason,
